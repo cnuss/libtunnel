@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/cloudflare/cloudflared/connection"
+	"github.com/cloudflare/cloudflared/ingress"
 	v1 "github.com/cnuss/libtunnel/v1"
 
 	"github.com/cnuss/libtunnel/v1alpha1"
@@ -1057,7 +1059,7 @@ func (r *recorder) kinds() []v1.EventKind {
 // the origin's, and an https origin keeps its scheme.
 func TestIngressAnswersOnlyItsLoop(t *testing.T) {
 	const loop = loopPrefix + "0123abcd"
-	ing, err := ingressFor("https://127.0.0.1:8443", loop, false)
+	ing, err := ingressFor("https://127.0.0.1:8443", loop, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1073,6 +1075,104 @@ func TestIngressAnswersOnlyItsLoop(t *testing.T) {
 		rule, _ := ing.FindMatchingRule("demo.tunneld.domain", tc.path)
 		if got := rule.Service.String(); got != tc.want {
 			t.Errorf("%s goes to %s, want %s", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestIngressSendsItsH2CPathOverH2C pins WithH2CPath's rule: a request under
+// the prefix, and only under it, goes to the origin through libtunnel's
+// HTTP/2 transport, the loop still first; an https origin, or no prefix,
+// leaves every request to cloudflared's own service.
+func TestIngressSendsItsH2CPathOverH2C(t *testing.T) {
+	const loop = loopPrefix + "0123abcd"
+	const prefix = "/_tunneld/tunneld.hooks.v1.HooksService/"
+	ing, err := ingressFor("http://127.0.0.1:8080", loop, false, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		h2c  bool
+	}{
+		{prefix + "Exec", true},
+		{prefix + "Run", true},
+		{"/_tunneld/mcp", false},
+		{"/_tunneld/tunneld.hooks.v1.HooksServicex/Exec", false},
+		{"/x" + prefix + "Exec", false},
+		{"/", false},
+	} {
+		rule, _ := ing.FindMatchingRule("demo.tunneld.domain", tc.path)
+		_, h2c := rule.Service.(ingress.MockOriginHTTPService)
+		if h2c != tc.h2c {
+			t.Errorf("%s over h2c: %v, want %v (%s)", tc.path, h2c, tc.h2c, rule.Service)
+		}
+	}
+	if rule, _ := ing.FindMatchingRule("demo.tunneld.domain", loop); rule.Service.String() != "http_status:204" {
+		t.Errorf("the loop goes to %s, want cloudflared's 204", rule.Service)
+	}
+	for _, service := range []string{"https://127.0.0.1:8443"} {
+		ing, err := ingressFor(service, loop, false, prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rule, _ := ing.FindMatchingRule("demo.tunneld.domain", prefix+"Exec"); rule.Service.String() != service {
+			t.Errorf("an %s origin sends %sExec to %s, want its own service", service, prefix, rule.Service)
+		}
+	}
+}
+
+// TestH2COriginIsFullDuplexHTTP2 pins the transport the rule carries: the
+// origin sees HTTP/2, the request's URL rewritten to it, and the request
+// body still being written while the response is read, which a two-way
+// stream needs.
+func TestH2COriginIsFullDuplexHTTP2(t *testing.T) {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			http.Error(w, r.Proto, http.StatusHTTPVersionNotSupported)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		buf := make([]byte, 64)
+		for {
+			n, err := r.Body.Read(buf)
+			if n > 0 {
+				_, _ = w.Write(buf[:n])
+				w.(http.Flusher).Flush()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}))
+	origin.Config.Protocols = protocols
+	origin.Start()
+	t.Cleanup(origin.Close)
+	u, _ := url.Parse(origin.URL)
+
+	body, send := io.Pipe()
+	defer send.Close()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://demo.tunneld.domain/stream", body)
+	resp, err := newH2COrigin(u).RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 {
+		t.Fatalf("origin answered %d over %s, want 200 over HTTP/2", resp.StatusCode, resp.Proto)
+	}
+	// Each line comes back before the next is sent: the stream runs both
+	// ways at once.
+	for _, line := range []string{"one\n", "two\n"} {
+		if _, err := io.WriteString(send, line); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(line))
+		if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != line {
+			t.Fatalf("echo of %q = %q, %v", line, got, err)
 		}
 	}
 }

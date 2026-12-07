@@ -296,6 +296,9 @@ type Backend struct {
 	// a scheme is used verbatim). Empty means the default (tunnel.pizza);
 	// v1.CloudflareProviderEnv supersedes either.
 	providerHost string
+	// h2cPath is the path prefix whose requests reach an http origin over
+	// HTTP/2 without TLS (WithH2CPath); v1.CloudflareH2CPathEnv supersedes it.
+	h2cPath string
 	// headers carries request headers added to the quick-tunnel mint call via
 	// WithHeader. Nil until the first WithHeader; overlaid by (and augmented
 	// with) v1.CloudflareHeadersEnv at mint time.
@@ -440,6 +443,17 @@ func (b *Backend) WithSecret(secret []byte) *Backend {
 // LIBTUNNEL__CLOUDFLARE_PROVIDER (env beats code).
 func (b *Backend) WithProvider(host string) *Backend {
 	b.providerHost = host
+	return b
+}
+
+// WithH2CPath sends requests under path, a prefix, to an http origin over
+// HTTP/2 without TLS, prior knowledge, rather than HTTP/1.1: a two-way stream,
+// a gRPC or Connect bidi call, needs HTTP/2 to cross the tunnel. The origin
+// has to speak it there (http.Protocols' UnencryptedHTTP2); every other
+// request reaches it as before. An https origin is unaffected. Env mirror:
+// LIBTUNNEL__CLOUDFLARE_H2C_PATH (env beats code).
+func (b *Backend) WithH2CPath(path string) *Backend {
+	b.h2cPath = path
 	return b
 }
 
@@ -1037,7 +1051,9 @@ func (b *Backend) connect(t *v1alpha1.TunnelImpl[*Spec], origin *url.URL) error 
 		}
 
 		internalRules := []ingress.Rule{}
-		parsed, err := ingressFor(service, loop, b.http2)
+		h2cPath := b.h2cPath
+		stringEnv(v1.CloudflareH2CPathEnv, &h2cPath)
+		parsed, err := ingressFor(service, loop, b.http2, h2cPath)
 		if err != nil {
 			return nil, err
 		}
@@ -1102,26 +1118,63 @@ func (b *Backend) connect(t *v1alpha1.TunnelImpl[*Spec], origin *url.URL) error 
 
 // ingressFor is cloudflared's ingress for one origin: the loop-through path
 // answered 204 by cloudflared itself, so the origin never sees the tunnel's
-// own verification, and every other request sent to service. HTTP/2 to the
-// origin follows WithHTTP2; the service's scheme picks http or https, and TLS
-// verification is off — a local origin may carry a self-signed cert.
-func ingressFor(service, loop string, http2 bool) (ingress.Ingress, error) {
+// own verification; with h2cPath and an http service, every request under it
+// sent to service over HTTP/2 without TLS (h2cOrigin); and every other
+// request sent to service as cloudflared sends it. HTTP/2 to the origin
+// otherwise follows WithHTTP2; the service's scheme picks http or https, and
+// TLS verification is off — a local origin may carry a self-signed cert.
+func ingressFor(service, loop string, http2 bool, h2cPath string) (ingress.Ingress, error) {
 	noTLSVerify := true
+	origin, err := url.Parse(service)
+	if err != nil {
+		return ingress.Ingress{}, fmt.Errorf("failed to parse ingress for %s: %w", service, err)
+	}
+	rules := []config.UnvalidatedIngressRule{
+		{Path: "^" + regexp.QuoteMeta(loop) + "$", Service: "http_status:204"},
+	}
+	h2c := h2cPath != "" && origin.Scheme == "http"
+	if h2c {
+		rules = append(rules, config.UnvalidatedIngressRule{Path: "^" + regexp.QuoteMeta(h2cPath), Service: service})
+	}
+	rules = append(rules, config.UnvalidatedIngressRule{Service: service})
 	parsed, err := ingress.ParseIngress(&config.Configuration{
 		OriginRequest: config.OriginRequestConfig{
 			NoTLSVerify: &noTLSVerify,
 			Http2Origin: &http2,
 		},
 		WarpRouting: config.WarpRoutingConfig{},
-		Ingress: []config.UnvalidatedIngressRule{
-			{Path: "^" + regexp.QuoteMeta(loop) + "$", Service: "http_status:204"},
-			{Service: service},
-		},
+		Ingress:     rules,
 	})
 	if err != nil {
 		return ingress.Ingress{}, fmt.Errorf("failed to parse ingress for %s: %w", service, err)
 	}
+	if h2c {
+		// cloudflared's own origin service dials HTTP/2 only over TLS, so the
+		// rule's service is one carrying a transport of libtunnel's; the
+		// exported MockOriginHTTPService is the only origin service outside
+		// cloudflared's package that takes one.
+		parsed.Rules[1].Service = ingress.MockOriginHTTPService{Transport: newH2COrigin(origin)}
+	}
 	return parsed, nil
+}
+
+// h2cOrigin carries a request to the origin over HTTP/2 without TLS, prior
+// knowledge, rewriting its URL to the origin's as cloudflared's own origin
+// service does.
+type h2cOrigin struct {
+	origin    *url.URL
+	transport *http.Transport
+}
+
+func newH2COrigin(origin *url.URL) h2cOrigin {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	return h2cOrigin{origin: origin, transport: &http.Transport{Protocols: protocols}}
+}
+
+func (o h2cOrigin) RoundTrip(req *http.Request) (*http.Response, error) {
+	req.URL.Host, req.URL.Scheme = o.origin.Host, "http"
+	return o.transport.RoundTrip(req)
 }
 
 // loopThroughClient is the client the verification goes out on.

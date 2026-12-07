@@ -343,6 +343,13 @@ const (
 	// CloudflareRelayOff is CloudflareRelayEnv's value for Cloudflare's edge,
 	// whatever the provider said.
 	CloudflareRelayOff = "off"
+
+	// CloudflareH2CPathEnv mirrors the Cloudflare backend's WithH2CPath: a
+	// path prefix whose requests reach an http origin over HTTP/2 without
+	// TLS, prior knowledge, rather than HTTP/1.1, so a two-way stream such as
+	// a gRPC or Connect bidi call crosses the tunnel. Every other request is
+	// unchanged. Unset, none is.
+	CloudflareH2CPathEnv = "LIBTUNNEL__CLOUDFLARE_H2C_PATH"
 )
 
 // Lifecycle is the shape of anything long-lived: when it is up, when it is
