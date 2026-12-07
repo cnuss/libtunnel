@@ -108,6 +108,19 @@ type Spec = spec.Spec
 // rides under.
 const RecordIDKey = spec.RecordIDKey
 
+// EdgeKey is spec.EdgeKey, the metadata key the provider's edge rides under.
+const EdgeKey = spec.EdgeKey
+
+// relayFor is whether s is served from the provider's own bridge: as
+// v1.CloudflareEdgeEnv says when it is set, which forces either way, else as
+// the provider said when it handed s over.
+func relayFor(s *Spec) bool {
+	if edge := os.Getenv(v1.CloudflareEdgeEnv); edge != "" {
+		return edge == v1.CloudflareEdgeRelay
+	}
+	return s.Edge() == v1.CloudflareEdgeRelay
+}
+
 // goneProbeDelay is how long the tunnel may have no connection at all before
 // the edge is asked whether it still has the tunnel. Long enough that an
 // ordinary reconnect — cloudflared's first backoff is a second — is over
@@ -481,8 +494,7 @@ func (b *Backend) Provider() v1.Provider[*Spec] {
 	// The bridge lives on the provider's host: the one host a network that
 	// allows nothing else already had to allow, for the mint. The mint
 	// applies its default endpoint lazily, so it is applied here too.
-	b.prober.WithBridge(bridgeFor(cmp.Or(qt.URL, quickTunnelURL))).
-		WithRelay(os.Getenv(v1.CloudflareEdgeEnv) == v1.CloudflareEdgeRelay)
+	b.prober.WithBridge(bridgeFor(cmp.Or(qt.URL, quickTunnelURL)))
 	qt.Headers = mintHeaders(b.headers)
 	qt.Token = b.token
 	return v1alpha1.Export(backendName, &hinted{backend: b, mint: qt})
@@ -579,6 +591,7 @@ var probeHint = func(ctx context.Context, prober *probe.Prober, hint *Spec, log 
 		WithHostname(hint.Hostname).
 		WithAccountTag(hint.AccountTag).
 		WithSecret(hint.Secret).
+		WithRelay(relayFor(hint)).
 		WithLogger(zerologger(log)).
 		Probe(asked, cancel)
 
@@ -850,6 +863,7 @@ func (b *Backend) connect(t *v1alpha1.TunnelImpl[*Spec], origin *url.URL) error 
 			WithHostname(spec.Hostname).
 			WithAccountTag(spec.AccountTag).
 			WithSecret(spec.Secret).
+			WithRelay(relayFor(spec)).
 			WithLogger(log)
 
 		// A tunnel deleted at the edge and a network that dropped look the

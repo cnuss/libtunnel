@@ -376,6 +376,61 @@ func TestQuickTunnelSuccess(t *testing.T) {
 	}
 }
 
+// TestQuickTunnelReadsTheEdge pins X-Tunnel-Edge onto the spec's metadata,
+// and its absence, a trycloudflare-style answer, leaving the edge
+// Cloudflare's.
+func TestQuickTunnelReadsTheEdge(t *testing.T) {
+	t.Setenv(v1.CloudflareEdgeEnv, "")
+	for name, tc := range map[string]struct {
+		header string
+		relay  bool
+	}{
+		"relay":    {"relay", true},
+		"none":     {"", false},
+		"anything": {"elsewhere", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.header != "" {
+					w.Header().Set("X-Tunnel-Edge", tc.header)
+				}
+				w.Write([]byte(specJSON))
+			}))
+			defer srv.Close()
+			spec, err := (&QuickTunnelProvider{URL: srv.URL}).Spec(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if spec.Edge() != tc.header || relayFor(spec) != tc.relay {
+				t.Errorf("edge %q, relay %v; want %q, %v", spec.Edge(), relayFor(spec), tc.header, tc.relay)
+			}
+		})
+	}
+}
+
+// TestEdgeEnvBeatsTheProvider pins precedence: LIBTUNNEL__CLOUDFLARE_EDGE
+// set forces either way, whatever the provider said; unset, the provider
+// decides.
+func TestEdgeEnvBeatsTheProvider(t *testing.T) {
+	for _, tc := range []struct {
+		env, said string
+		relay     bool
+	}{
+		{"", "relay", true},
+		{"", "", false},
+		{v1.CloudflareEdgeCloudflare, "relay", false},
+		{v1.CloudflareEdgeRelay, "", true},
+		{"elsewhere", "relay", false},
+	} {
+		t.Setenv(v1.CloudflareEdgeEnv, tc.env)
+		s := &Spec{}
+		s.WithMeta(EdgeKey, tc.said)
+		if got := relayFor(s); got != tc.relay {
+			t.Errorf("env %q, provider %q: relay %v, want %v", tc.env, tc.said, got, tc.relay)
+		}
+	}
+}
+
 // TestQuickTunnelHonorsProviderEnv pins the env mirror on the direct provider
 // path: v1.CloudflareProviderEnv names the mint host for a QuickTunnelProvider
 // constructed on its own, exactly as it does for one the Backend builds — the

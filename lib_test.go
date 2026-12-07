@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -344,17 +345,22 @@ func (r *relayRegistrar) UnregisterConnection(context.Context) {}
 
 func (r *relayRegistrar) UpdateLocalConfiguration(context.Context, []byte) error { return nil }
 
-// TestRelayEdgeCarriesRequests pins LIBTUNNEL__CLOUDFLARE_EDGE=relay end to
-// end, against the edge the way local/cloudflare's relay.ts plays it: the
-// mint and the bridge on one host, each WebSocket plain HTTP/2 with the edge
-// the client, naming its tunnel in the query, registering on the control
-// stream, and a request sent on a registered connection reaching the origin.
-func TestRelayEdgeCarriesRequests(t *testing.T) {
-	id := uuid.New()
+// relayEdge is the provider the way tunneld.it runs it, and local/cloudflare's
+// relay.ts plays it: the mint and the bridge on one host. The mint answers
+// spec for tunnel id, with X-Tunnel-Edge set to edge when it is not empty,
+// and counts its answers. Each WebSocket on /relay is plain HTTP/2 with the
+// edge the client: it registers on the control stream, and the connection is
+// handed on once registered, with the tunnel its upgrade named.
+func relayEdge(t *testing.T, id uuid.UUID, edge string, mints *atomic.Int32) <-chan relayConn {
+	t.Helper()
 	spec := fmt.Sprintf(`{"success":true,"result":{"id":%q,"name":"relay","hostname":"relay.test","account_tag":"tag","secret":"c2VjcmV0"}}`, id)
 	registered := make(chan relayConn, 16)
-	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/relay" {
+			mints.Add(1)
+			if edge != "" {
+				w.Header().Set("X-Tunnel-Edge", edge)
+			}
 			fmt.Fprint(w, spec)
 			return
 		}
@@ -391,14 +397,17 @@ func TestRelayEdgeCarriesRequests(t *testing.T) {
 			},
 		}.ServeHTTP(w, r)
 	}))
-	t.Cleanup(edge.Close)
-	t.Setenv(v1.CloudflareProviderEnv, edge.URL)
+	t.Cleanup(srv.Close)
+	t.Setenv(v1.CloudflareProviderEnv, srv.URL)
 	t.Setenv(v1.CloudflareMintWaitEnv, "0")
-	t.Setenv(v1.CloudflareEdgeEnv, v1.CloudflareEdgeRelay)
+	return registered
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	tun := libtunnel.New(libtunnel.Cloudflare()).WithContext(ctx)
+// serveRelay serves an origin on tun's listener, waits for the relay edge to
+// hold connIndex 0 and 1 for tunnel id, and sends a request on each that
+// must reach the origin.
+func serveRelay(t *testing.T, ctx context.Context, tun libtunnel.TunnelV1, id uuid.UUID, registered <-chan relayConn) {
+	t.Helper()
 	lis := tun.Listener()
 	if lis == nil {
 		t.Fatalf("no listener: %v", tun.Err())
@@ -410,7 +419,7 @@ func TestRelayEdgeCarriesRequests(t *testing.T) {
 	}()
 
 	held := map[byte]relayConn{}
-	for len(held) < 2 || held[0].cc == nil || held[1].cc == nil {
+	for held[0].cc == nil || held[1].cc == nil {
 		select {
 		case c := <-registered:
 			if c.tunnel != id.String() || c.id != id {
@@ -418,7 +427,7 @@ func TestRelayEdgeCarriesRequests(t *testing.T) {
 			}
 			held[c.index] = c
 		case <-ctx.Done():
-			t.Fatalf("connections registered: %v, want indexes 0 and 1: %v", len(held), context.Cause(ctx))
+			t.Fatalf("connections registered: %d, want indexes 0 and 1: %v", len(held), context.Cause(ctx))
 		}
 	}
 
@@ -436,5 +445,57 @@ func TestRelayEdgeCarriesRequests(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || string(got) != "hello from the origin at /hello" {
 			t.Errorf("index %d answered %d %q, want the origin", index, resp.StatusCode, got)
 		}
+	}
+}
+
+// TestRelayEdgeCarriesRequests pins relay mode end to end, taken either way:
+// from LIBTUNNEL__CLOUDFLARE_EDGE=relay, or, with it unset, from the mint
+// answering X-Tunnel-Edge: relay. Each WebSocket names its tunnel, registers
+// on the control stream, and a request on each registered connection
+// reaches the origin.
+func TestRelayEdgeCarriesRequests(t *testing.T) {
+	for name, tc := range map[string]struct{ env, header string }{
+		"the env":               {env: v1.CloudflareEdgeRelay},
+		"the provider's header": {header: v1.CloudflareEdgeRelay},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := uuid.New()
+			var mints atomic.Int32
+			registered := relayEdge(t, id, tc.header, &mints)
+			t.Setenv(v1.CloudflareEdgeEnv, tc.env)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			serveRelay(t, ctx, libtunnel.New(libtunnel.Cloudflare()).WithContext(ctx), id, registered)
+		})
+	}
+}
+
+// TestRelayEdgeSurvivesReplay pins the edge riding the spec: a tunnel minted
+// with X-Tunnel-Edge: relay serializes with it, and the replay is served from
+// the relay with no mint at all, the edge vouching for the spec through the
+// relay as well.
+func TestRelayEdgeSurvivesReplay(t *testing.T) {
+	id := uuid.New()
+	var mints atomic.Int32
+	registered := relayEdge(t, id, v1.CloudflareEdgeRelay, &mints)
+	t.Setenv(v1.CloudflareEdgeEnv, "")
+
+	first, stop := context.WithTimeout(context.Background(), 30*time.Second)
+	tun := libtunnel.New(libtunnel.Cloudflare()).WithContext(first)
+	serveRelay(t, first, tun, id, registered)
+	serialized := tun.Serialize()
+	stop()
+	<-tun.Done()
+	if !strings.Contains(serialized, `"edge":"relay"`) {
+		t.Fatalf("serialized spec carries no relay edge: %s", serialized)
+	}
+
+	minted := mints.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	serveRelay(t, ctx, libtunnel.From(serialized).WithContext(ctx), id, registered)
+	if again := mints.Load() - minted; again != 0 {
+		t.Errorf("replay minted %d times, want the spec served as given", again)
 	}
 }

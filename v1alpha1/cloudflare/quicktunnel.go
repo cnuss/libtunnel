@@ -38,6 +38,10 @@ const (
 	secretHeader     = "X-Secret"
 )
 
+// edgeHeader is how a provider says which edge its tunnel is served from:
+// "relay" for its own bridge, read into the spec's metadata (EdgeKey).
+const edgeHeader = "X-Tunnel-Edge"
+
 // throttleReason renders a throttle's cause with the wait the provider asked
 // for, so an error a caller reads carries the number it would otherwise have
 // to find in a log line.
@@ -347,6 +351,9 @@ func (p *QuickTunnelProvider) Spec(ctx context.Context) (*Spec, error) {
 				for _, value := range values {
 					out.spec.WithResponseHeader(key, value)
 				}
+			}
+			if edge := resp.Header.Get(edgeHeader); edge != "" {
+				out.spec.WithMeta(EdgeKey, edge)
 			}
 			if !throttled {
 				if !own && mintWait > 0 {
