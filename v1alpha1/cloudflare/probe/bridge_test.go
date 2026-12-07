@@ -297,32 +297,51 @@ func (e *relayEdge) serve(t *testing.T) string {
 	return "ws://" + srv.Listener.Addr().String() + BridgePath
 }
 
-// TestRelayRoutesOnlyTheBridge pins relay mode's one route: the bridge, never
-// the edge's own addresses, whatever answered last; and nothing at all
-// without a bridge.
+// TestRelayRoutesOnlyTheBridge pins relay mode's one route: the relay, never
+// the edge's own addresses, whatever answered last, and with no bridge named
+// at all; and an empty relay leaving Cloudflare's routes.
 func TestRelayRoutesOnlyTheBridge(t *testing.T) {
-	p := New().WithRelay(true)
+	p := New().WithRelay("wss://relay.example/relay")
+	p.bridges = nil
 	if got := p.routes(); !slices.Equal(got, []route{routeBridge}) {
-		t.Errorf("routes = %v, want the bridge alone", got)
+		t.Errorf("routes = %v, want the relay alone", got)
 	}
 	p.remember(routeDirect)
 	if got := p.routes(); !slices.Equal(got, []route{routeBridge}) {
-		t.Errorf("routes after the edge answered = %v, want the bridge alone", got)
+		t.Errorf("routes after the edge answered = %v, want the relay alone", got)
 	}
-	p.bridges = nil
-	if got := p.routes(); len(got) != 0 {
-		t.Errorf("routes with no bridge = %v, want none", got)
+	if got := New().WithRelay("").routes(); !slices.Equal(got, []route{routeDirect, routeBridge}) {
+		t.Errorf("routes with no relay = %v, want direct, bridge", got)
+	}
+}
+
+// TestWithRelayTakesOnlyAWebSocketURL pins the knob: a ws or wss URL with a
+// host is the relay, kept as given, path and query included; anything else is
+// Cloudflare's edge.
+func TestWithRelayTakesOnlyAWebSocketURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"wss://tunneld.to/relay":           "wss://tunneld.to/relay",
+		"wss://tunneld.to":                 "wss://tunneld.to",
+		"ws://localhost:8787/relay?r=east": "ws://localhost:8787/relay?r=east",
+		"https://tunneld.to/relay":         "",
+		"wss:///relay":                     "",
+		"":                                 "",
+	} {
+		if got := New().WithRelay(in).Relay(); got != want {
+			t.Errorf("WithRelay(%q).Relay() = %q, want %q", in, got, want)
+		}
 	}
 }
 
 // TestRelayNeverFallsBackToTheDefault pins that relay mode dials only the
-// bridge it was named: the default one carries TLS to Cloudflare's edge, not
-// plain HTTP/2 to the provider's.
+// relay it was named, never a bridge: those carry TLS to Cloudflare's edge,
+// not plain HTTP/2 to the provider's.
 func TestRelayNeverFallsBackToTheDefault(t *testing.T) {
 	refusing := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(refusing.Close)
-	p := New().WithBridge("ws://" + refusing.Listener.Addr().String() + BridgePath).WithRelay(true)
-	fallback, _ := url.Parse(bridgeServer(t, echoServer(t)))
+	working := bridgeServer(t, echoServer(t))
+	p := New().WithBridge(working).WithRelay("ws://" + refusing.Listener.Addr().String() + BridgePath)
+	fallback, _ := url.Parse(working)
 	p.bridges[1] = fallback
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -336,13 +355,14 @@ func TestRelayNeverFallsBackToTheDefault(t *testing.T) {
 // TestRelayForwarderCarriesPlaintext pins the supervisor's path in relay
 // mode: it dials the forwarder with TLSConfigs as if it were the edge, the
 // forwarder terminates that TLS on loopback, and the bridge sees the bytes
-// in the clear, on an upgrade naming the tunnel. The forwarder's certificate
-// is trusted by relay mode's configs alone.
+// in the clear, on an upgrade to the relay's own path and query with the
+// tunnel added. The forwarder's certificate is trusted by relay mode's
+// configs alone.
 func TestRelayForwarderCarriesPlaintext(t *testing.T) {
 	const id = "5b7ef4ad-2d4f-4a8e-9a43-62d7d39c1f0b"
 	tunnels := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tunnels <- r.URL.Query().Get("tunnel")
+		tunnels <- r.URL.Path + "?" + r.URL.Query().Encode()
 		websocket.Server{
 			Handshake: func(*websocket.Config, *http.Request) error { return nil },
 			Handler: func(ws *websocket.Conn) {
@@ -358,7 +378,7 @@ func TestRelayForwarderCarriesPlaintext(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	p := New().WithID(id).WithBridge("ws://" + srv.Listener.Addr().String() + BridgePath).WithRelay(true)
+	p := New().WithID(id).WithRelay("ws://" + srv.Listener.Addr().String() + "/edge?region=east")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	local, err := p.forward(ctx, routeBridge, p.dialBridge)
@@ -377,8 +397,8 @@ func TestRelayForwarderCarriesPlaintext(t *testing.T) {
 	}
 	defer conn.Close()
 	roundTrip(t, conn)
-	if got := <-tunnels; got != id {
-		t.Errorf("upgrade named tunnel %q, want %q", got, id)
+	if got, want := <-tunnels, "/edge?region=east&tunnel="+id; got != want {
+		t.Errorf("upgrade to %q, want %q", got, want)
 	}
 }
 
@@ -392,8 +412,7 @@ func TestRelayProbe(t *testing.T) {
 		WithID(id.String()).
 		WithAccountTag("account").
 		WithSecret([]byte("secret")).
-		WithBridge(edge.serve(t)).
-		WithRelay(true)
+		WithRelay(edge.serve(t))
 
 	ctx, cancel := context.WithCancelCause(context.Background())
 	if err := p.Probe(ctx, cancel); err != nil {

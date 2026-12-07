@@ -330,22 +330,19 @@ const (
 	// fails spec resolution.
 	CloudflareMintWaitEnv = "LIBTUNNEL__CLOUDFLARE_MINT_WAIT"
 
-	// CloudflareEdgeEnv picks the edge the connector reaches, over what the
-	// provider said. CloudflareEdgeRelay makes the provider's bridge
-	// (wss://<host>/relay) the edge itself: the only route, never 7844 and
-	// never the default bridge, carrying plain HTTP/2 inside the WebSocket,
-	// each upgrade naming the tunnel in its query (tunnel=<id>). Any other
-	// value, CloudflareEdgeCloudflare for one, makes it Cloudflare's, reached
-	// directly or through a bridge. Unset, the provider decides: a mint or
-	// replay answered with X-Tunnel-Edge: relay is served from its bridge,
-	// and the spec keeps that through every replay.
-	CloudflareEdgeEnv = "LIBTUNNEL__CLOUDFLARE_EDGE"
-	// CloudflareEdgeRelay is CloudflareEdgeEnv's relay value, and what a
-	// provider's X-Tunnel-Edge says for it.
-	CloudflareEdgeRelay = "relay"
-	// CloudflareEdgeCloudflare is CloudflareEdgeEnv's value for Cloudflare's
-	// edge, whatever the provider said.
-	CloudflareEdgeCloudflare = "cloudflare"
+	// CloudflareRelayEnv picks the edge the connector reaches, over what the
+	// provider said. A ws or wss URL, taken as given, makes that relay the
+	// edge itself: the only route, never 7844 and never a bridge, carrying
+	// plain HTTP/2 inside the WebSocket, each upgrade adding the tunnel to
+	// the URL's query (tunnel=<id>). CloudflareRelayOff makes it
+	// Cloudflare's, reached directly or through a bridge. Unset, the provider
+	// decides: a mint or replay answered with X-Tunnel-Relay: <url> is served
+	// from that relay, and the spec keeps it through every replay. Anything
+	// else fails the connection.
+	CloudflareRelayEnv = "LIBTUNNEL__CLOUDFLARE_RELAY"
+	// CloudflareRelayOff is CloudflareRelayEnv's value for Cloudflare's edge,
+	// whatever the provider said.
+	CloudflareRelayOff = "off"
 )
 
 // Lifecycle is the shape of anything long-lived: when it is up, when it is

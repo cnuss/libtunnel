@@ -376,23 +376,20 @@ func TestQuickTunnelSuccess(t *testing.T) {
 	}
 }
 
-// TestQuickTunnelReadsTheEdge pins X-Tunnel-Edge onto the spec's metadata,
-// and its absence, a trycloudflare-style answer, leaving the edge
-// Cloudflare's.
-func TestQuickTunnelReadsTheEdge(t *testing.T) {
-	t.Setenv(v1.CloudflareEdgeEnv, "")
-	for name, tc := range map[string]struct {
-		header string
-		relay  bool
-	}{
-		"relay":    {"relay", true},
-		"none":     {"", false},
-		"anything": {"elsewhere", false},
+// TestQuickTunnelReadsTheRelay pins X-Tunnel-Relay onto the spec's metadata
+// as given, and its absence, a trycloudflare-style answer, leaving
+// Cloudflare's edge.
+func TestQuickTunnelReadsTheRelay(t *testing.T) {
+	t.Setenv(v1.CloudflareRelayEnv, "")
+	for name, header := range map[string]string{
+		"a relay":             "wss://tunneld.to/relay",
+		"a relay at its root": "wss://tunneld.to",
+		"none":                "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.header != "" {
-					w.Header().Set("X-Tunnel-Edge", tc.header)
+				if header != "" {
+					w.Header().Set("X-Tunnel-Relay", header)
 				}
 				w.Write([]byte(specJSON))
 			}))
@@ -401,32 +398,37 @@ func TestQuickTunnelReadsTheEdge(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if spec.Edge() != tc.header || relayFor(spec) != tc.relay {
-				t.Errorf("edge %q, relay %v; want %q, %v", spec.Edge(), relayFor(spec), tc.header, tc.relay)
+			relay, err := relayFor(spec)
+			if spec.Relay() != header || relay != header || err != nil {
+				t.Errorf("spec relay %q, relayFor %q, %v; want %q", spec.Relay(), relay, err, header)
 			}
 		})
 	}
 }
 
-// TestEdgeEnvBeatsTheProvider pins precedence: LIBTUNNEL__CLOUDFLARE_EDGE
-// set forces either way, whatever the provider said; unset, the provider
-// decides.
-func TestEdgeEnvBeatsTheProvider(t *testing.T) {
+// TestRelayEnvBeatsTheProvider pins precedence: LIBTUNNEL__CLOUDFLARE_RELAY
+// set forces either way, a URL for that relay and "off" for Cloudflare's
+// edge, whatever the provider said; unset, the provider decides; and a relay
+// that is not a ws or wss URL, from either, is an error.
+func TestRelayEnvBeatsTheProvider(t *testing.T) {
 	for _, tc := range []struct {
-		env, said string
-		relay     bool
+		env, said, want string
+		fails           bool
 	}{
-		{"", "relay", true},
-		{"", "", false},
-		{v1.CloudflareEdgeCloudflare, "relay", false},
-		{v1.CloudflareEdgeRelay, "", true},
-		{"elsewhere", "relay", false},
+		{"", "wss://tunneld.to/relay", "wss://tunneld.to/relay", false},
+		{"", "", "", false},
+		{v1.CloudflareRelayOff, "wss://tunneld.to/relay", "", false},
+		{"ws://localhost:8787/relay", "", "ws://localhost:8787/relay", false},
+		{"ws://localhost:8787/relay", "wss://tunneld.to/relay", "ws://localhost:8787/relay", false},
+		{"relay", "wss://tunneld.to/relay", "", true},
+		{"", "https://tunneld.to/relay", "", true},
 	} {
-		t.Setenv(v1.CloudflareEdgeEnv, tc.env)
+		t.Setenv(v1.CloudflareRelayEnv, tc.env)
 		s := &Spec{}
-		s.WithMeta(EdgeKey, tc.said)
-		if got := relayFor(s); got != tc.relay {
-			t.Errorf("env %q, provider %q: relay %v, want %v", tc.env, tc.said, got, tc.relay)
+		s.WithMeta(RelayKey, tc.said)
+		got, err := relayFor(s)
+		if got != tc.want || (err != nil) != tc.fails {
+			t.Errorf("env %q, provider %q: relayFor = %q, %v; want %q, fails %v", tc.env, tc.said, got, err, tc.want, tc.fails)
 		}
 	}
 }

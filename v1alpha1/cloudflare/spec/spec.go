@@ -22,10 +22,10 @@ const Backend = "cloudflare"
 // tunnel.
 const RecordIDKey = "record_id"
 
-// EdgeKey names, in a spec's metadata, the edge the provider says its tunnel
-// is served from: returned by the mint as X-Tunnel-Edge, "relay" for the
-// provider's own bridge (see v1.CloudflareEdgeEnv), empty for Cloudflare's.
-const EdgeKey = "edge"
+// RelayKey names, in a spec's metadata, the relay the provider serves its
+// tunnel from: returned by the mint as X-Tunnel-Relay, a ws or wss URL taken
+// as given (see v1.CloudflareRelayEnv). Absent for Cloudflare's edge.
+const RelayKey = "relay"
 
 // Meta is what tunnel.pizza said beside the spec, typed. The interface speaks
 // in keys (v1.SpecMetadata); they are filled in here and read out from here,
@@ -34,7 +34,7 @@ const EdgeKey = "edge"
 // headers are carried as sent.
 type Meta struct {
 	recordID string
-	edge     string
+	relay    string
 	messages []string
 	headers  http.Header
 }
@@ -57,15 +57,15 @@ var _ v1.Spec = (*Spec)(nil)
 // Metadata implements v1.Spec: Meta, under its keys. Nil when there is
 // nothing in it.
 func (s *Spec) Metadata() v1.SpecMetadata {
-	if s == nil || (s.meta.recordID == "" && s.meta.edge == "") {
+	if s == nil || (s.meta.recordID == "" && s.meta.relay == "") {
 		return nil
 	}
 	meta := v1.SpecMetadata{}
 	if s.meta.recordID != "" {
 		meta[RecordIDKey] = s.meta.recordID
 	}
-	if s.meta.edge != "" {
-		meta[EdgeKey] = s.meta.edge
+	if s.meta.relay != "" {
+		meta[RelayKey] = s.meta.relay
 	}
 	return meta
 }
@@ -76,8 +76,8 @@ func (s *Spec) WithMeta(key, value string) v1.Spec {
 	switch key {
 	case RecordIDKey:
 		s.meta.recordID = value
-	case EdgeKey:
-		s.meta.edge = value
+	case RelayKey:
+		s.meta.relay = value
 	}
 	return s
 }
@@ -124,13 +124,13 @@ func (s *Spec) RecordID() string {
 	return s.meta.recordID
 }
 
-// Edge is the edge the provider said the tunnel is served from (EdgeKey),
-// or "" when it said nothing.
-func (s *Spec) Edge() string {
+// Relay is the relay the provider said the tunnel is served from
+// (RelayKey), or "" for Cloudflare's edge.
+func (s *Spec) Relay() string {
 	if s == nil {
 		return ""
 	}
-	return s.meta.edge
+	return s.meta.relay
 }
 
 // GetHostname implements v1.Spec.
