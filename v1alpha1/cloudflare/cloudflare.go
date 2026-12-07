@@ -481,7 +481,8 @@ func (b *Backend) Provider() v1.Provider[*Spec] {
 	// The bridge lives on the provider's host: the one host a network that
 	// allows nothing else already had to allow, for the mint. The mint
 	// applies its default endpoint lazily, so it is applied here too.
-	b.prober.WithBridge(bridgeFor(cmp.Or(qt.URL, quickTunnelURL)))
+	b.prober.WithBridge(bridgeFor(cmp.Or(qt.URL, quickTunnelURL))).
+		WithRelay(os.Getenv(v1.CloudflareEdgeEnv) == v1.CloudflareEdgeRelay)
 	qt.Headers = mintHeaders(b.headers)
 	qt.Token = b.token
 	return v1alpha1.Export(backendName, &hinted{backend: b, mint: qt})
