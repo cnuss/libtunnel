@@ -22,6 +22,11 @@ const Backend = "cloudflare"
 // tunnel.
 const RecordIDKey = "record_id"
 
+// EdgeKey names, in a spec's metadata, the edge the provider says its tunnel
+// is served from: returned by the mint as X-Tunnel-Edge, "relay" for the
+// provider's own bridge (see v1.CloudflareEdgeEnv), empty for Cloudflare's.
+const EdgeKey = "edge"
+
 // Meta is what tunnel.pizza said beside the spec, typed. The interface speaks
 // in keys (v1.SpecMetadata); they are filled in here and read out from here,
 // best effort — a key this backend does not know is dropped on the way in,
@@ -29,6 +34,7 @@ const RecordIDKey = "record_id"
 // headers are carried as sent.
 type Meta struct {
 	recordID string
+	edge     string
 	messages []string
 	headers  http.Header
 }
@@ -51,10 +57,17 @@ var _ v1.Spec = (*Spec)(nil)
 // Metadata implements v1.Spec: Meta, under its keys. Nil when there is
 // nothing in it.
 func (s *Spec) Metadata() v1.SpecMetadata {
-	if s == nil || s.meta.recordID == "" {
+	if s == nil || (s.meta.recordID == "" && s.meta.edge == "") {
 		return nil
 	}
-	return v1.SpecMetadata{RecordIDKey: s.meta.recordID}
+	meta := v1.SpecMetadata{}
+	if s.meta.recordID != "" {
+		meta[RecordIDKey] = s.meta.recordID
+	}
+	if s.meta.edge != "" {
+		meta[EdgeKey] = s.meta.edge
+	}
+	return meta
 }
 
 // WithMeta implements v1.Spec: a key this backend knows lands in Meta, any
@@ -63,6 +76,8 @@ func (s *Spec) WithMeta(key, value string) v1.Spec {
 	switch key {
 	case RecordIDKey:
 		s.meta.recordID = value
+	case EdgeKey:
+		s.meta.edge = value
 	}
 	return s
 }
@@ -107,6 +122,15 @@ func (s *Spec) RecordID() string {
 		return ""
 	}
 	return s.meta.recordID
+}
+
+// Edge is the edge the provider said the tunnel is served from (EdgeKey),
+// or "" when it said nothing.
+func (s *Spec) Edge() string {
+	if s == nil {
+		return ""
+	}
+	return s.meta.edge
 }
 
 // GetHostname implements v1.Spec.

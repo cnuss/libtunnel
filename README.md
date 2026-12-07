@@ -342,7 +342,7 @@ starts as given.
 | `LIBTUNNEL__CLOUDFLARE_PROVIDER` | `WithProvider()` — quick-tunnel provider host, default `tunnel.pizza` (endpoint `https://<host>/tunnel` synthesized; a value with a scheme is used verbatim) |
 | `LIBTUNNEL__CLOUDFLARE_HEADERS` | `WithHeader()`, on the backend or the tunnel — request headers on the mint call, comma-separated `K=V` (e.g. `X-Opaque=true`, or `X-Ephemeral=true` to mark the mint unreclaimable once reaped); entries beat code per key. No escaping — values can't contain `,` or `=`. |
 | `LIBTUNNEL__CLOUDFLARE_MINT_WAIT` | How long a hostname minted anywhere but `tunnel.pizza` waits before it is handed back (Go duration, default `5s`): `tunnel.pizza` answers once the DNS record has spread, another endpoint may answer before. `0` skips it; an unparsable value fails spec resolution. |
-| `LIBTUNNEL__CLOUDFLARE_EDGE` | `relay` makes the provider's bridge (`wss://<host>/relay?tunnel=<id>`) the edge itself: the only route, never 7844 or the default bridge, with plain HTTP/2 inside the WebSocket and the outer `wss` the only TLS. Unset or any other value, the edge is Cloudflare's. |
+| `LIBTUNNEL__CLOUDFLARE_EDGE` | `relay` makes the provider's bridge (`wss://<host>/relay?tunnel=<id>`) the edge itself: the only route, never 7844 or the default bridge, with plain HTTP/2 inside the WebSocket and the outer `wss` the only TLS. `cloudflare` (or any other value) forces Cloudflare's edge. Unset, the provider decides: a mint or replay answered with `X-Tunnel-Edge: relay` is served from its bridge, and the spec keeps that (metadata `edge`) through every replay. |
 
 The Cloudflare backend also has a bare activation switch, `LIBTUNNEL__CLOUDFLARE=1`,
 used by the binary below to select it without a spec handoff.

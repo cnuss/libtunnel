@@ -58,6 +58,43 @@ func TestRecordIDRidesTheEnvelopeNotTheSpec(t *testing.T) {
 	}
 }
 
+// TestEdgeRidesTheEnvelope pins the provider's edge beside the record: under
+// "metadata", alone or with a record, and back on the spec after a decode, so
+// a replay of a relay tunnel stays one.
+func TestEdgeRidesTheEnvelope(t *testing.T) {
+	for name, record := range map[string]string{"alone": "", "with a record": "rec-1"} {
+		t.Run(name, func(t *testing.T) {
+			s := &Spec{ID: "id-1", Hostname: "h.tunneld.domain", AccountTag: "tag", Secret: []byte("s")}
+			s.WithMeta(EdgeKey, "relay")
+			if record != "" {
+				s.WithMeta(RecordIDKey, record)
+			}
+			envelope := s.Serialize()
+			var e struct {
+				Spec     map[string]json.RawMessage `json:"spec"`
+				Metadata map[string]string          `json:"metadata"`
+			}
+			if err := json.Unmarshal([]byte(envelope), &e); err != nil {
+				t.Fatal(err)
+			}
+			if _, inSpec := e.Spec["edge"]; inSpec || e.Metadata["edge"] != "relay" {
+				t.Errorf("edge not beside the spec as metadata.edge: %s", envelope)
+			}
+			_, raw, aside, err := v1alpha1.DecodeSpec(envelope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := &Spec{}
+			if err := v1alpha1.Unpack(raw, aside, got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Edge() != "relay" || got.RecordID() != record {
+				t.Errorf("round trip edge %q record %q, want relay and %q", got.Edge(), got.RecordID(), record)
+			}
+		})
+	}
+}
+
 // TestNoRecordIDWritesNoMetadata pins that a spec with nothing beside it
 // serializes without a metadata key at all, and decodes the same.
 func TestNoRecordIDWritesNoMetadata(t *testing.T) {
