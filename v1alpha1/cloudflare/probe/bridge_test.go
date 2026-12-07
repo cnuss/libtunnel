@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"io"
 	"net"
@@ -9,9 +10,15 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/cloudflare/cloudflared/connection"
+	"github.com/cloudflare/cloudflared/tunnelrpc"
+	"github.com/cloudflare/cloudflared/tunnelrpc/pogs"
+	"github.com/google/uuid"
+	"golang.org/x/net/http2"
 	"golang.org/x/net/websocket"
 )
 
@@ -220,4 +227,184 @@ func TestDialBridgeFallsBackToTheDefault(t *testing.T) {
 	}
 	defer conn.Close()
 	roundTrip(t, conn)
+}
+
+// relayEdge is the edge the way relay mode reaches it, local/cloudflare's
+// relay.ts in Go: a WebSocket on /relay carrying plain HTTP/2, the edge the
+// HTTP/2 client. It opens the control stream and serves registerConnection on
+// it, recording what each upgrade and registration named.
+type relayEdge struct {
+	mu        sync.Mutex
+	tunnels   []string
+	indexes   []byte
+	tunnelIDs []uuid.UUID
+}
+
+func (e *relayEdge) RegisterConnection(_ context.Context, _ pogs.TunnelAuth, tunnelID uuid.UUID, connIndex byte, _ *pogs.ConnectionOptions) (*pogs.ConnectionDetails, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.indexes = append(e.indexes, connIndex)
+	e.tunnelIDs = append(e.tunnelIDs, tunnelID)
+	return &pogs.ConnectionDetails{UUID: uuid.New(), Location: "relay"}, nil
+}
+
+func (e *relayEdge) UnregisterConnection(context.Context) {}
+
+func (e *relayEdge) UpdateLocalConfiguration(context.Context, []byte) error { return nil }
+
+func (e *relayEdge) serve(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != BridgePath {
+			http.NotFound(w, r)
+			return
+		}
+		e.mu.Lock()
+		e.tunnels = append(e.tunnels, r.URL.Query().Get("tunnel"))
+		e.mu.Unlock()
+		websocket.Server{
+			Handshake: func(*websocket.Config, *http.Request) error { return nil },
+			Handler: func(ws *websocket.Conn) {
+				defer ws.Close()
+				ws.PayloadType = websocket.BinaryFrame
+				cc, err := (&http2.Transport{}).NewClientConn(ws)
+				if err != nil {
+					return
+				}
+				defer cc.Close()
+				body, toConnector := io.Pipe()
+				defer toConnector.Close()
+				req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://edge/", body)
+				if err != nil {
+					return
+				}
+				req.Header.Set(connection.InternalUpgradeHeader, connection.ControlStreamUpgrade)
+				resp, err := cc.RoundTrip(req)
+				if err != nil {
+					return
+				}
+				defer resp.Body.Close()
+				stream := struct {
+					io.Reader
+					io.Writer
+					io.Closer
+				}{resp.Body, toConnector, toConnector}
+				_ = tunnelrpc.NewRegistrationServer(e).Serve(r.Context(), stream)
+			},
+		}.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return "ws://" + srv.Listener.Addr().String() + BridgePath
+}
+
+// TestRelayRoutesOnlyTheBridge pins relay mode's one route: the bridge, never
+// the edge's own addresses, whatever answered last; and nothing at all
+// without a bridge.
+func TestRelayRoutesOnlyTheBridge(t *testing.T) {
+	p := New().WithRelay(true)
+	if got := p.routes(); !slices.Equal(got, []route{routeBridge}) {
+		t.Errorf("routes = %v, want the bridge alone", got)
+	}
+	p.remember(routeDirect)
+	if got := p.routes(); !slices.Equal(got, []route{routeBridge}) {
+		t.Errorf("routes after the edge answered = %v, want the bridge alone", got)
+	}
+	p.bridges = nil
+	if got := p.routes(); len(got) != 0 {
+		t.Errorf("routes with no bridge = %v, want none", got)
+	}
+}
+
+// TestRelayNeverFallsBackToTheDefault pins that relay mode dials only the
+// bridge it was named: the default one carries TLS to Cloudflare's edge, not
+// plain HTTP/2 to the provider's.
+func TestRelayNeverFallsBackToTheDefault(t *testing.T) {
+	refusing := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(refusing.Close)
+	p := New().WithBridge("ws://" + refusing.Listener.Addr().String() + BridgePath).WithRelay(true)
+	fallback, _ := url.Parse(bridgeServer(t, echoServer(t)))
+	p.bridges[1] = fallback
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if conn, err := p.dialBridge(ctx); err == nil {
+		conn.Close()
+		t.Fatal("dialBridge in relay mode reached the fallback bridge")
+	}
+}
+
+// TestRelayForwarderCarriesPlaintext pins the supervisor's path in relay
+// mode: it dials the forwarder with TLSConfigs as if it were the edge, the
+// forwarder terminates that TLS on loopback, and the bridge sees the bytes
+// in the clear, on an upgrade naming the tunnel. The forwarder's certificate
+// is trusted by relay mode's configs alone.
+func TestRelayForwarderCarriesPlaintext(t *testing.T) {
+	const id = "5b7ef4ad-2d4f-4a8e-9a43-62d7d39c1f0b"
+	tunnels := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tunnels <- r.URL.Query().Get("tunnel")
+		websocket.Server{
+			Handshake: func(*websocket.Config, *http.Request) error { return nil },
+			Handler: func(ws *websocket.Conn) {
+				defer ws.Close()
+				ws.PayloadType = websocket.BinaryFrame
+				got := make([]byte, len("through the bridge"))
+				if _, err := io.ReadFull(ws, got); err != nil || string(got) != "through the bridge" {
+					return
+				}
+				_, _ = ws.Write(got)
+			},
+		}.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	p := New().WithID(id).WithBridge("ws://" + srv.Listener.Addr().String() + BridgePath).WithRelay(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	local, err := p.forward(ctx, routeBridge, p.dialBridge)
+	if err != nil {
+		t.Fatalf("forward: %v", err)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	if stranger, err := tls.DialWithDialer(dialer, "tcp", local, New().TLSConfigs()[connection.HTTP2]); err == nil {
+		stranger.Close()
+		t.Fatal("a prober outside relay mode trusted the forwarder")
+	}
+	<-tunnels
+	conn, err := tls.DialWithDialer(dialer, "tcp", local, p.TLSConfigs()[connection.HTTP2])
+	if err != nil {
+		t.Fatalf("TLS to the forwarder with TLSConfigs: %v", err)
+	}
+	defer conn.Close()
+	roundTrip(t, conn)
+	if got := <-tunnels; got != id {
+		t.Errorf("upgrade named tunnel %q, want %q", got, id)
+	}
+}
+
+// TestRelayProbe pins the probe against a plain-h2 edge: it reaches the edge
+// through the bridge alone, with no TLS inside the WebSocket, names the
+// tunnel on the upgrade, and registers on probeConnIndex.
+func TestRelayProbe(t *testing.T) {
+	id := uuid.New()
+	edge := &relayEdge{}
+	p := New().
+		WithID(id.String()).
+		WithAccountTag("account").
+		WithSecret([]byte("secret")).
+		WithBridge(edge.serve(t)).
+		WithRelay(true)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	if err := p.Probe(ctx, cancel); err != nil {
+		t.Fatalf("Probe = %v, want the edge's welcome", err)
+	}
+	edge.mu.Lock()
+	defer edge.mu.Unlock()
+	if !slices.Equal(edge.tunnels, []string{id.String()}) {
+		t.Errorf("upgrades named %v, want the tunnel once", edge.tunnels)
+	}
+	if !slices.Equal(edge.indexes, []byte{probeConnIndex}) || !slices.Equal(edge.tunnelIDs, []uuid.UUID{id}) {
+		t.Errorf("registrations = indexes %v, tunnels %v; want %d for %s", edge.indexes, edge.tunnelIDs, probeConnIndex, id)
+	}
 }

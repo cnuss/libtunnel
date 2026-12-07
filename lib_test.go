@@ -6,8 +6,10 @@ package libtunnel_test
 // the top turns the process into the child.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/cloudflare/cloudflared/connection"
+	"github.com/cloudflare/cloudflared/tunnelrpc"
+	"github.com/cloudflare/cloudflared/tunnelrpc/pogs"
+	"github.com/google/uuid"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/websocket"
 
 	"github.com/cnuss/libtunnel"
 	v1 "github.com/cnuss/libtunnel/v1"
@@ -305,5 +315,126 @@ func TestSpecHostnameWithPort(t *testing.T) {
 	}
 	if want := "port-child host=scenario domain=tunneld.domain:8443 port=8443"; !strings.Contains(string(out), want) {
 		t.Errorf("child output does not contain %q", want)
+	}
+}
+
+// relayConn is one connection the relay edge holds: the HTTP/2 client end
+// of a WebSocket, and the registration that arrived on it.
+type relayConn struct {
+	tunnel string
+	index  byte
+	id     uuid.UUID
+	cc     *http2.ClientConn
+}
+
+// relayRegistrar answers registerConnection for one WebSocket, handing the
+// connection on once it has registered.
+type relayRegistrar struct {
+	conn       relayConn
+	registered chan<- relayConn
+}
+
+func (r *relayRegistrar) RegisterConnection(_ context.Context, _ pogs.TunnelAuth, id uuid.UUID, index byte, _ *pogs.ConnectionOptions) (*pogs.ConnectionDetails, error) {
+	r.conn.index, r.conn.id = index, id
+	r.registered <- r.conn
+	return &pogs.ConnectionDetails{UUID: uuid.New(), Location: "relay"}, nil
+}
+
+func (r *relayRegistrar) UnregisterConnection(context.Context) {}
+
+func (r *relayRegistrar) UpdateLocalConfiguration(context.Context, []byte) error { return nil }
+
+// TestRelayEdgeCarriesRequests pins LIBTUNNEL__CLOUDFLARE_EDGE=relay end to
+// end, against the edge the way local/cloudflare's relay.ts plays it: the
+// mint and the bridge on one host, each WebSocket plain HTTP/2 with the edge
+// the client, naming its tunnel in the query, registering on the control
+// stream, and a request sent on a registered connection reaching the origin.
+func TestRelayEdgeCarriesRequests(t *testing.T) {
+	id := uuid.New()
+	spec := fmt.Sprintf(`{"success":true,"result":{"id":%q,"name":"relay","hostname":"relay.test","account_tag":"tag","secret":"c2VjcmV0"}}`, id)
+	registered := make(chan relayConn, 16)
+	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/relay" {
+			fmt.Fprint(w, spec)
+			return
+		}
+		tunnel := r.URL.Query().Get("tunnel")
+		websocket.Server{
+			Handshake: func(*websocket.Config, *http.Request) error { return nil },
+			Handler: func(ws *websocket.Conn) {
+				defer ws.Close()
+				ws.PayloadType = websocket.BinaryFrame
+				cc, err := (&http2.Transport{}).NewClientConn(ws)
+				if err != nil {
+					return
+				}
+				defer cc.Close()
+				body, toConnector := io.Pipe()
+				defer toConnector.Close()
+				req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://edge/", body)
+				if err != nil {
+					return
+				}
+				req.Header.Set(connection.InternalUpgradeHeader, connection.ControlStreamUpgrade)
+				resp, err := cc.RoundTrip(req)
+				if err != nil {
+					return
+				}
+				defer resp.Body.Close()
+				stream := struct {
+					io.Reader
+					io.Writer
+					io.Closer
+				}{resp.Body, toConnector, toConnector}
+				registrar := &relayRegistrar{conn: relayConn{tunnel: tunnel, cc: cc}, registered: registered}
+				_ = tunnelrpc.NewRegistrationServer(registrar).Serve(r.Context(), stream)
+			},
+		}.ServeHTTP(w, r)
+	}))
+	t.Cleanup(edge.Close)
+	t.Setenv(v1.CloudflareProviderEnv, edge.URL)
+	t.Setenv(v1.CloudflareMintWaitEnv, "0")
+	t.Setenv(v1.CloudflareEdgeEnv, v1.CloudflareEdgeRelay)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tun := libtunnel.New(libtunnel.Cloudflare()).WithContext(ctx)
+	lis := tun.Listener()
+	if lis == nil {
+		t.Fatalf("no listener: %v", tun.Err())
+	}
+	go func() {
+		_ = http.Serve(lis, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "hello from the origin at %s", r.URL.Path)
+		}))
+	}()
+
+	held := map[byte]relayConn{}
+	for len(held) < 2 || held[0].cc == nil || held[1].cc == nil {
+		select {
+		case c := <-registered:
+			if c.tunnel != id.String() || c.id != id {
+				t.Fatalf("registration on index %d named tunnel %q (query) and %s (rpc), want %s", c.index, c.tunnel, c.id, id)
+			}
+			held[c.index] = c
+		case <-ctx.Done():
+			t.Fatalf("connections registered: %v, want indexes 0 and 1: %v", len(held), context.Cause(ctx))
+		}
+	}
+
+	for _, index := range []byte{0, 1} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://relay.test/hello", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := held[index].cc.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("request on index %d: %v", index, err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(got) != "hello from the origin at /hello" {
+			t.Errorf("index %d answered %d %q, want the origin", index, resp.StatusCode, got)
+		}
 	}
 }

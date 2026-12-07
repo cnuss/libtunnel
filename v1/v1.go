@@ -329,6 +329,16 @@ const (
 	// endpoint may answer before. "0" skips the wait. An unparsable value
 	// fails spec resolution.
 	CloudflareMintWaitEnv = "LIBTUNNEL__CLOUDFLARE_MINT_WAIT"
+
+	// CloudflareEdgeEnv picks the edge the connector reaches. Set to
+	// CloudflareEdgeRelay, the provider's bridge (wss://<host>/relay) is the
+	// edge itself: the only route, never 7844 and never the default bridge,
+	// carrying plain HTTP/2 inside the WebSocket, each upgrade naming the
+	// tunnel in its query (tunnel=<id>). Unset or any other value, the edge is
+	// Cloudflare's, reached directly or through a bridge.
+	CloudflareEdgeEnv = "LIBTUNNEL__CLOUDFLARE_EDGE"
+	// CloudflareEdgeRelay is CloudflareEdgeEnv's relay value.
+	CloudflareEdgeRelay = "relay"
 )
 
 // Lifecycle is the shape of anything long-lived: when it is up, when it is

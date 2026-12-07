@@ -11,12 +11,17 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -164,6 +169,16 @@ type Prober struct {
 	// host with no CA store reaches the bridge as it reaches the mint.
 	bridgeTLS *tls.Config
 
+	// relay is whether the bridge is the edge itself rather than a way to
+	// it: plain HTTP/2 inside the WebSocket, no TLS, and the only route. The
+	// supervisor still dials TLS, so the forwarder terminates it on loopback
+	// with relayServer, a certificate only relayClients trust.
+	relay        bool
+	relayOnce    sync.Once
+	relayServer  *tls.Config
+	relayClients map[connection.Protocol]*tls.Config
+	relayErr     error
+
 	// preferred is the route that answered last, tried first until
 	// preferredUntil. A network that refused 7844 once refuses it still,
 	// and waiting out that refusal every time costs dialTimeout per ask —
@@ -256,6 +271,16 @@ func (p *Prober) WithBridge(endpoint string) *Prober {
 	return p
 }
 
+// WithRelay makes the bridge the edge: the WebSocket carries plain HTTP/2,
+// with the outer wss the only TLS, and is the only route. Only the bridge
+// WithBridge named is dialed, never DefaultBridge, and each upgrade names the
+// tunnel in the query (tunnel=<id>) so the provider can route it before any
+// registration.
+func (p *Prober) WithRelay(relay bool) *Prober {
+	p.relay = relay
+	return p
+}
+
 // Bridge reports the bridge tried first: the one WithBridge named, else
 // DefaultBridge.
 func (p *Prober) Bridge() string {
@@ -279,6 +304,11 @@ func (p *Prober) WithLogger(log *zerolog.Logger) *Prober {
 // set, so it is ready before anything has been reached, and every protocol
 // gets an entry because a nil config is a panic one layer down.
 func (p *Prober) TLSConfigs() map[connection.Protocol]*tls.Config {
+	if p.relay {
+		if _, clients, err := p.relayTLS(); err == nil {
+			return clients
+		}
+	}
 	p.tlsConfigsOnce.Do(func() {
 		p.tlsConfigs = make(map[connection.Protocol]*tls.Config, len(connection.ProtocolList))
 		for _, protocol := range connection.ProtocolList {
@@ -393,8 +423,12 @@ func (p *Prober) EdgeAddrs(ctx context.Context) []string {
 		if r == routeDirect {
 			return nil
 		}
-		p.log.Info().Stringer("route", r).
-			Msg("edge unreachable at its own addresses, pinning the tunnel to this route")
+		if p.relay {
+			p.log.Info().Stringer("route", r).Msg("the bridge is the edge, pinning the tunnel to it")
+		} else {
+			p.log.Info().Stringer("route", r).
+				Msg("edge unreachable at its own addresses, pinning the tunnel to this route")
+		}
 
 		// The caller dials these addresses itself and knows nothing of
 		// WebSockets, so it gets a loopback address instead and the
@@ -411,10 +445,74 @@ func (p *Prober) EdgeAddrs(ctx context.Context) []string {
 	return nil
 }
 
+// relayTLS is the forwarder's TLS in relay mode, made once: a self-signed
+// certificate for every protocol's edge server name, the server config that
+// presents it, and per protocol the client config that trusts it and nothing
+// else. It never leaves loopback.
+func (p *Prober) relayTLS() (*tls.Config, map[connection.Protocol]*tls.Config, error) {
+	p.relayOnce.Do(func() {
+		var names []string
+		for _, protocol := range connection.ProtocolList {
+			if settings := protocol.TLSSettings(); settings != nil {
+				names = append(names, settings.ServerName)
+			}
+		}
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			p.relayErr = fmt.Errorf("relay forwarder key: %w", err)
+			return
+		}
+		now := time.Now()
+		template := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "libtunnel relay forwarder"},
+			DNSNames:              names,
+			NotBefore:             now.Add(-time.Hour),
+			NotAfter:              now.AddDate(10, 0, 0),
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+		if err != nil {
+			p.relayErr = fmt.Errorf("relay forwarder certificate: %w", err)
+			return
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			p.relayErr = fmt.Errorf("relay forwarder certificate: %w", err)
+			return
+		}
+		pool := x509.NewCertPool()
+		pool.AddCert(leaf)
+		p.relayServer = &tls.Config{
+			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}},
+		}
+		p.relayClients = make(map[connection.Protocol]*tls.Config, len(connection.ProtocolList))
+		for _, protocol := range connection.ProtocolList {
+			if settings := protocol.TLSSettings(); settings != nil {
+				p.relayClients[protocol] = &tls.Config{
+					ServerName: settings.ServerName,
+					NextProtos: settings.NextProtos,
+					RootCAs:    pool,
+				}
+			}
+		}
+	})
+	return p.relayServer, p.relayClients, p.relayErr
+}
+
 // all is every route this prober has, in the order they are tried when
 // nothing is remembered: the edge itself, then the bridge when a provider
 // host was named for it.
 func (p *Prober) all() []route {
+	if p.relay {
+		if len(p.bridges) == 0 {
+			return nil
+		}
+		return []route{routeBridge}
+	}
 	routes := []route{routeDirect}
 	if len(p.bridges) > 0 {
 		routes = append(routes, routeBridge)
@@ -428,6 +526,9 @@ func (p *Prober) all() []route {
 // one that stopped is not waited on twice.
 func (p *Prober) routes() []route {
 	all := p.all()
+	if p.relay {
+		return all
+	}
 	p.routeMu.Lock()
 	first := p.preferred
 	if time.Now().After(p.preferredUntil) {
@@ -554,6 +655,14 @@ func (p *Prober) forward(ctx context.Context, r route, dial func(context.Context
 	if err != nil {
 		return "", fmt.Errorf("listen for the %s forwarder: %w", r, err)
 	}
+	if p.relay {
+		server, _, err := p.relayTLS()
+		if err != nil {
+			listener.Close()
+			return "", err
+		}
+		listener = tls.NewListener(listener, server)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -592,8 +701,12 @@ func (p *Prober) dialBridge(ctx context.Context) (net.Conn, error) {
 	if len(p.bridges) == 0 {
 		return nil, errors.New("no bridge named")
 	}
+	bridges := p.bridges
+	if p.relay {
+		bridges = bridges[:1]
+	}
 	var err error
-	for _, bridge := range p.bridges {
+	for _, bridge := range bridges {
 		var conn net.Conn
 		conn, err = p.dialOneBridge(ctx, bridge)
 		if err == nil {
@@ -605,6 +718,13 @@ func (p *Prober) dialBridge(ctx context.Context) (net.Conn, error) {
 }
 
 func (p *Prober) dialOneBridge(ctx context.Context, bridge *url.URL) (net.Conn, error) {
+	if p.relay {
+		named := *bridge
+		query := named.Query()
+		query.Set("tunnel", p.id)
+		named.RawQuery = query.Encode()
+		bridge = &named
+	}
 	secure := bridge.Scheme == "wss"
 	scheme, port := "http", "80"
 	if secure {
@@ -678,6 +798,9 @@ func (p *Prober) dialEdge(ctx context.Context, tlsConfig *tls.Config, r route) (
 		raw, err := p.dialBridge(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if p.relay {
+			return raw, nil
 		}
 		conn := tls.Client(raw, tlsConfig)
 		if err := conn.HandshakeContext(ctx); err != nil {
