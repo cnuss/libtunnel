@@ -511,3 +511,103 @@ func TestRelayEdgeSurvivesReplay(t *testing.T) {
 		t.Errorf("replay minted %d times, want the spec served as given", again)
 	}
 }
+
+// TestH2CPathCrossesTheTunnel pins LIBTUNNEL__CLOUDFLARE_H2C_PATH end to end,
+// through cloudflared from the relay edge: a request under the path reaches
+// an origin that speaks HTTP/1.1 and HTTP/2 without TLS as HTTP/2, both ways
+// at once, each line echoed back before the next is sent; any other request
+// reaches it as HTTP/1.1, as before.
+func TestH2CPathCrossesTheTunnel(t *testing.T) {
+	id := uuid.New()
+	var mints atomic.Int32
+	_, registered := relayEdge(t, id, true, &mints)
+	t.Setenv(v1.CloudflareRelayEnv, "")
+	t.Setenv(v1.CloudflareH2CPathEnv, "/rpc/")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tun := libtunnel.New(libtunnel.Cloudflare()).WithContext(ctx)
+	lis := tun.Listener()
+	if lis == nil {
+		t.Fatalf("no listener: %v", tun.Err())
+	}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	origin := &http.Server{Protocols: protocols, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/rpc/") {
+			fmt.Fprint(w, r.Proto)
+			return
+		}
+		if r.ProtoMajor != 2 {
+			http.Error(w, r.Proto, http.StatusHTTPVersionNotSupported)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		buf := make([]byte, 64)
+		for {
+			n, err := r.Body.Read(buf)
+			if n > 0 {
+				_, _ = w.Write(buf[:n])
+				w.(http.Flusher).Flush()
+			}
+			if err != nil {
+				return
+			}
+		}
+	})}
+	go func() { _ = origin.Serve(lis) }()
+	t.Cleanup(func() { _ = origin.Close() })
+
+	var cc *http2.ClientConn
+	for cc == nil {
+		select {
+		case c := <-registered:
+			if c.index == 0 {
+				cc = c.cc
+			}
+		case <-ctx.Done():
+			t.Fatalf("no connection registered on index 0: %v", context.Cause(ctx))
+		}
+	}
+
+	plain, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://relay.test/plain", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := cc.RoundTrip(plain)
+	if err != nil {
+		t.Fatalf("plain request: %v", err)
+	}
+	proto, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(proto) != "HTTP/1.1" {
+		t.Errorf("a request off the path reached the origin over %q, want HTTP/1.1", proto)
+	}
+
+	body, send := io.Pipe()
+	defer send.Close()
+	stream, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://relay.test/rpc/echo", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = cc.RoundTrip(stream)
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		got, _ := io.ReadAll(resp.Body)
+		t.Fatalf("the path answered %d %q, want 200 over HTTP/2", resp.StatusCode, got)
+	}
+	for _, line := range []string{"one\n", "two\n"} {
+		if _, err := io.WriteString(send, line); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(line))
+		if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != line {
+			t.Fatalf("echo of %q through the tunnel = %q, %v", line, got, err)
+		}
+	}
+}
