@@ -169,11 +169,12 @@ type Prober struct {
 	// host with no CA store reaches the bridge as it reaches the mint.
 	bridgeTLS *tls.Config
 
-	// relay is whether the bridge is the edge itself rather than a way to
-	// it: plain HTTP/2 inside the WebSocket, no TLS, and the only route. The
-	// supervisor still dials TLS, so the forwarder terminates it on loopback
-	// with relayServer, a certificate only relayClients trust.
-	relay        bool
+	// relay is the edge itself, when the provider serves its tunnels from
+	// one rather than Cloudflare's: plain HTTP/2 inside its WebSocket, no
+	// TLS, and the only route. Nil for Cloudflare's edge. The supervisor
+	// still dials TLS, so the forwarder terminates it on loopback with
+	// relayServer, a certificate only relayClients trust.
+	relay        *url.URL
 	relayOnce    sync.Once
 	relayServer  *tls.Config
 	relayClients map[connection.Protocol]*tls.Config
@@ -271,14 +272,25 @@ func (p *Prober) WithBridge(endpoint string) *Prober {
 	return p
 }
 
-// WithRelay makes the bridge the edge: the WebSocket carries plain HTTP/2,
-// with the outer wss the only TLS, and is the only route. Only the bridge
-// WithBridge named is dialed, never DefaultBridge, and each upgrade names the
-// tunnel in the query (tunnel=<id>) so the provider can route it before any
-// registration.
-func (p *Prober) WithRelay(relay bool) *Prober {
-	p.relay = relay
+// WithRelay makes endpoint, a ws or wss URL taken as given, the edge: the
+// WebSocket carries plain HTTP/2, with the outer wss the only TLS, and is the
+// only route, never 7844 and never a bridge. Each upgrade adds the tunnel to
+// the endpoint's query (tunnel=<id>) so the provider can route it before any
+// registration. An empty or unusable endpoint leaves Cloudflare's edge.
+func (p *Prober) WithRelay(endpoint string) *Prober {
+	p.relay = nil
+	if u, err := url.Parse(endpoint); err == nil && u.Host != "" && (u.Scheme == "ws" || u.Scheme == "wss") {
+		p.relay = u
+	}
 	return p
+}
+
+// Relay reports the relay WithRelay named, or "" for Cloudflare's edge.
+func (p *Prober) Relay() string {
+	if p.relay == nil {
+		return ""
+	}
+	return p.relay.String()
 }
 
 // Bridge reports the bridge tried first: the one WithBridge named, else
@@ -304,7 +316,7 @@ func (p *Prober) WithLogger(log *zerolog.Logger) *Prober {
 // set, so it is ready before anything has been reached, and every protocol
 // gets an entry because a nil config is a panic one layer down.
 func (p *Prober) TLSConfigs() map[connection.Protocol]*tls.Config {
-	if p.relay {
+	if p.relay != nil {
 		if _, clients, err := p.relayTLS(); err == nil {
 			return clients
 		}
@@ -423,8 +435,8 @@ func (p *Prober) EdgeAddrs(ctx context.Context) []string {
 		if r == routeDirect {
 			return nil
 		}
-		if p.relay {
-			p.log.Info().Stringer("route", r).Msg("the bridge is the edge, pinning the tunnel to it")
+		if p.relay != nil {
+			p.log.Info().Stringer("route", r).Stringer("relay", p.relay).Msg("the relay is the edge, pinning the tunnel to it")
 		} else {
 			p.log.Info().Stringer("route", r).
 				Msg("edge unreachable at its own addresses, pinning the tunnel to this route")
@@ -507,10 +519,7 @@ func (p *Prober) relayTLS() (*tls.Config, map[connection.Protocol]*tls.Config, e
 // nothing is remembered: the edge itself, then the bridge when a provider
 // host was named for it.
 func (p *Prober) all() []route {
-	if p.relay {
-		if len(p.bridges) == 0 {
-			return nil
-		}
+	if p.relay != nil {
 		return []route{routeBridge}
 	}
 	routes := []route{routeDirect}
@@ -526,7 +535,7 @@ func (p *Prober) all() []route {
 // one that stopped is not waited on twice.
 func (p *Prober) routes() []route {
 	all := p.all()
-	if p.relay {
+	if p.relay != nil {
 		return all
 	}
 	p.routeMu.Lock()
@@ -655,7 +664,7 @@ func (p *Prober) forward(ctx context.Context, r route, dial func(context.Context
 	if err != nil {
 		return "", fmt.Errorf("listen for the %s forwarder: %w", r, err)
 	}
-	if p.relay {
+	if p.relay != nil {
 		server, _, err := p.relayTLS()
 		if err != nil {
 			listener.Close()
@@ -698,12 +707,12 @@ func (p *Prober) forward(ctx context.Context, r route, dial func(context.Context
 // writes rides the frames unread. Through the proxy where the environment names one,
 // since a network that needs this route usually has one.
 func (p *Prober) dialBridge(ctx context.Context) (net.Conn, error) {
-	if len(p.bridges) == 0 {
-		return nil, errors.New("no bridge named")
-	}
 	bridges := p.bridges
-	if p.relay {
-		bridges = bridges[:1]
+	if p.relay != nil {
+		bridges = []*url.URL{p.relay}
+	}
+	if len(bridges) == 0 {
+		return nil, errors.New("no bridge named")
 	}
 	var err error
 	for _, bridge := range bridges {
@@ -718,7 +727,7 @@ func (p *Prober) dialBridge(ctx context.Context) (net.Conn, error) {
 }
 
 func (p *Prober) dialOneBridge(ctx context.Context, bridge *url.URL) (net.Conn, error) {
-	if p.relay {
+	if p.relay != nil {
 		named := *bridge
 		query := named.Query()
 		query.Set("tunnel", p.id)
@@ -799,7 +808,7 @@ func (p *Prober) dialEdge(ctx context.Context, tlsConfig *tls.Config, r route) (
 		if err != nil {
 			return nil, err
 		}
-		if p.relay {
+		if p.relay != nil {
 			return raw, nil
 		}
 		conn := tls.Client(raw, tlsConfig)

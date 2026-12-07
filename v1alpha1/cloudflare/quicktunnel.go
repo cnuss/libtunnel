@@ -38,9 +38,9 @@ const (
 	secretHeader     = "X-Secret"
 )
 
-// edgeHeader is how a provider says which edge its tunnel is served from:
-// "relay" for its own bridge, read into the spec's metadata (EdgeKey).
-const edgeHeader = "X-Tunnel-Edge"
+// relayHeader is how a provider names the relay its tunnel is served from, a
+// ws or wss URL, read into the spec's metadata (RelayKey).
+const relayHeader = "X-Tunnel-Relay"
 
 // throttleReason renders a throttle's cause with the wait the provider asked
 // for, so an error a caller reads carries the number it would otherwise have
@@ -352,8 +352,8 @@ func (p *QuickTunnelProvider) Spec(ctx context.Context) (*Spec, error) {
 					out.spec.WithResponseHeader(key, value)
 				}
 			}
-			if edge := resp.Header.Get(edgeHeader); edge != "" {
-				out.spec.WithMeta(EdgeKey, edge)
+			if relay := resp.Header.Get(relayHeader); relay != "" {
+				out.spec.WithMeta(RelayKey, relay)
 			}
 			if !throttled {
 				if !own && mintWait > 0 {

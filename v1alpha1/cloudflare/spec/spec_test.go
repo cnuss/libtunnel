@@ -58,14 +58,14 @@ func TestRecordIDRidesTheEnvelopeNotTheSpec(t *testing.T) {
 	}
 }
 
-// TestEdgeRidesTheEnvelope pins the provider's edge beside the record: under
-// "metadata", alone or with a record, and back on the spec after a decode, so
-// a replay of a relay tunnel stays one.
-func TestEdgeRidesTheEnvelope(t *testing.T) {
+// TestRelayRidesTheEnvelope pins the provider's relay beside the record:
+// under "metadata", alone or with a record, and back on the spec after a
+// decode, so a replay dials the same relay.
+func TestRelayRidesTheEnvelope(t *testing.T) {
 	for name, record := range map[string]string{"alone": "", "with a record": "rec-1"} {
 		t.Run(name, func(t *testing.T) {
 			s := &Spec{ID: "id-1", Hostname: "h.tunneld.domain", AccountTag: "tag", Secret: []byte("s")}
-			s.WithMeta(EdgeKey, "relay")
+			s.WithMeta(RelayKey, "wss://tunneld.to/relay")
 			if record != "" {
 				s.WithMeta(RecordIDKey, record)
 			}
@@ -77,8 +77,8 @@ func TestEdgeRidesTheEnvelope(t *testing.T) {
 			if err := json.Unmarshal([]byte(envelope), &e); err != nil {
 				t.Fatal(err)
 			}
-			if _, inSpec := e.Spec["edge"]; inSpec || e.Metadata["edge"] != "relay" {
-				t.Errorf("edge not beside the spec as metadata.edge: %s", envelope)
+			if _, inSpec := e.Spec["relay"]; inSpec || e.Metadata["relay"] != "wss://tunneld.to/relay" {
+				t.Errorf("relay not beside the spec as metadata.relay: %s", envelope)
 			}
 			_, raw, aside, err := v1alpha1.DecodeSpec(envelope)
 			if err != nil {
@@ -88,8 +88,8 @@ func TestEdgeRidesTheEnvelope(t *testing.T) {
 			if err := v1alpha1.Unpack(raw, aside, got); err != nil {
 				t.Fatal(err)
 			}
-			if got.Edge() != "relay" || got.RecordID() != record {
-				t.Errorf("round trip edge %q record %q, want relay and %q", got.Edge(), got.RecordID(), record)
+			if got.Relay() != "wss://tunneld.to/relay" || got.RecordID() != record {
+				t.Errorf("round trip relay %q record %q, want the relay and %q", got.Relay(), got.RecordID(), record)
 			}
 		})
 	}

@@ -108,17 +108,29 @@ type Spec = spec.Spec
 // rides under.
 const RecordIDKey = spec.RecordIDKey
 
-// EdgeKey is spec.EdgeKey, the metadata key the provider's edge rides under.
-const EdgeKey = spec.EdgeKey
+// RelayKey is spec.RelayKey, the metadata key the provider's relay rides
+// under.
+const RelayKey = spec.RelayKey
 
-// relayFor is whether s is served from the provider's own bridge: as
-// v1.CloudflareEdgeEnv says when it is set, which forces either way, else as
-// the provider said when it handed s over.
-func relayFor(s *Spec) bool {
-	if edge := os.Getenv(v1.CloudflareEdgeEnv); edge != "" {
-		return edge == v1.CloudflareEdgeRelay
+// relayFor is the relay s is served from, "" for Cloudflare's edge: as
+// v1.CloudflareRelayEnv says when it is set, which forces either way, else as
+// the provider said when it handed s over. A relay that is not a ws or wss
+// URL is an error, whichever said it.
+func relayFor(s *Spec) (string, error) {
+	relay, from := s.Relay(), "the provider's "+relayHeader
+	if env, set := os.LookupEnv(v1.CloudflareRelayEnv); set && env != "" {
+		relay, from = env, v1.CloudflareRelayEnv
+		if env == v1.CloudflareRelayOff {
+			return "", nil
+		}
 	}
-	return s.Edge() == v1.CloudflareEdgeRelay
+	if relay == "" {
+		return "", nil
+	}
+	if u, err := url.Parse(relay); err != nil || u.Host == "" || (u.Scheme != "ws" && u.Scheme != "wss") {
+		return "", fmt.Errorf("%s: %q is not a ws or wss URL", from, relay)
+	}
+	return relay, nil
 }
 
 // goneProbeDelay is how long the tunnel may have no connection at all before
@@ -582,16 +594,20 @@ func (p *hinted) Spec(ctx context.Context) (*Spec, error) {
 // probeHint asks the edge, through prober, whether hint is live. A var so a
 // test can answer without an edge.
 var probeHint = func(ctx context.Context, prober *probe.Prober, hint *Spec, log *slog.Logger) error {
+	relay, err := relayFor(hint)
+	if err != nil {
+		return err
+	}
 	timed, stop := context.WithTimeout(ctx, probe.Timeout)
 	defer stop()
 	asked, cancel := context.WithCancelCause(timed)
 
-	err := prober.
+	err = prober.
 		WithID(hint.ID).
 		WithHostname(hint.Hostname).
 		WithAccountTag(hint.AccountTag).
 		WithSecret(hint.Secret).
-		WithRelay(relayFor(hint)).
+		WithRelay(relay).
 		WithLogger(zerologger(log)).
 		Probe(asked, cancel)
 
@@ -858,12 +874,16 @@ func (b *Backend) connect(t *v1alpha1.TunnelImpl[*Spec], origin *url.URL) error 
 
 		originDialer := ingress.NewOriginDialer(ingress.OriginConfig{}, log)
 
+		relay, err := relayFor(spec)
+		if err != nil {
+			return nil, err
+		}
 		prober := b.prober.
 			WithID(spec.ID).
 			WithHostname(spec.Hostname).
 			WithAccountTag(spec.AccountTag).
 			WithSecret(spec.Secret).
-			WithRelay(relayFor(spec)).
+			WithRelay(relay).
 			WithLogger(log)
 
 		// A tunnel deleted at the edge and a network that dropped look the
