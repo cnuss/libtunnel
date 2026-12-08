@@ -326,8 +326,10 @@ const (
 	// CloudflareMintWaitEnv sets how long a hostname minted anywhere but
 	// tunnel.pizza waits before it is handed back (time.ParseDuration syntax,
 	// default 5s): tunnel.pizza answers once the record has spread, another
-	// endpoint may answer before. "0" skips the wait. An unparsable value
-	// fails spec resolution.
+	// endpoint may answer before. "0" skips the wait, and is the provider
+	// vouching that its hostname answers at once: the tunnel is established
+	// at its first live connection, with no loop-through from this machine.
+	// An unparsable value fails spec resolution.
 	CloudflareMintWaitEnv = "LIBTUNNEL__CLOUDFLARE_MINT_WAIT"
 
 	// CloudflareRelayEnv picks the edge the connector reaches, over what the
