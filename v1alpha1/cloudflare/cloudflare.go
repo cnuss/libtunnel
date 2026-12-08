@@ -827,6 +827,11 @@ func (b *Backend) connect(t *v1alpha1.TunnelImpl[*Spec], origin *url.URL) error 
 		return fmt.Errorf("loop-through nonce: %w", err)
 	}
 	loop := loopPrefix + hex.EncodeToString(nonce)
+	// A mint wait of zero is a provider vouching that its hostname answers at
+	// once: the tunnel is established at its first live connection, with no
+	// loop-through from this machine, which may not reach its own address.
+	wait, err := time.ParseDuration(os.Getenv(v1.CloudflareMintWaitEnv))
+	vouched := err == nil && wait == 0
 	t.Logger().Info("origin wired", "origin", service)
 	ctx := t.Context()
 	log := zerologger(t.Logger())
@@ -983,6 +988,11 @@ func (b *Backend) connect(t *v1alpha1.TunnelImpl[*Spec], origin *url.URL) error 
 				if alive && b.establishing.CompareAndSwap(false, true) {
 					go func() {
 						defer b.establishing.Store(false)
+						if vouched {
+							t.Logger().Info("tunnel established, as the provider vouches", "hostname", spec.GetHostname())
+							t.Emit(v1.Event{Kind: v1.EventEstablished})
+							return
+						}
 						b.establish(ctx, t, loopThroughClient(prober.LookupAddrs, spec.GetHostname()), "https://"+spec.GetHostname()+loop, t.Logger())
 					}()
 				}

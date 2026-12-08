@@ -611,3 +611,47 @@ func TestH2CPathCrossesTheTunnel(t *testing.T) {
 		}
 	}
 }
+
+// TestMintWaitZeroVouchesForTheHostname pins a mint wait of zero as the
+// provider vouching for its hostname: URL answers at the first live
+// connection, with no loop-through, though relay.test resolves nowhere. Any
+// other wait keeps the loop-through, which cannot answer here, so URL comes
+// back empty when the tunnel's context ends.
+func TestMintWaitZeroVouchesForTheHostname(t *testing.T) {
+	for wait, vouched := range map[string]bool{"0": true, "1ms": false} {
+		t.Run("wait "+wait, func(t *testing.T) {
+			id := uuid.New()
+			var mints atomic.Int32
+			_, registered := relayEdge(t, id, true, &mints)
+			t.Setenv(v1.CloudflareRelayEnv, "")
+			t.Setenv(v1.CloudflareMintWaitEnv, wait)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			tun := libtunnel.New(libtunnel.Cloudflare()).WithContext(ctx)
+			lis := tun.Listener()
+			if lis == nil {
+				t.Fatalf("no listener: %v", tun.Err())
+			}
+			go func() { _ = http.Serve(lis, http.NotFoundHandler()) }()
+			select {
+			case <-registered:
+			case <-ctx.Done():
+				t.Fatalf("never registered: %v", tun.Err())
+			}
+			if !vouched {
+				// Long enough for the loop-through to be tried and fail.
+				short, stop := context.WithTimeout(ctx, 2*time.Second)
+				defer stop()
+				go func() { <-short.Done(); cancel() }()
+			}
+			got := tun.URL()
+			if (got != nil) != vouched {
+				t.Errorf("URL() = %v with a mint wait of %s, want answered %v", got, wait, vouched)
+			}
+			if vouched && (got == nil || got.Host != "relay.test") {
+				t.Errorf("URL() = %v, want the minted hostname", got)
+			}
+		})
+	}
+}
