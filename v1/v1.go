@@ -56,9 +56,9 @@ const (
 	// Reconnecting will not bring it back: the spec that names it is dead and
 	// a caller holding one should discard it and mint fresh.
 	//
-	// It does not end the tunnel. cloudflared keeps retrying either way, and
-	// stopping is the caller's decision to make — which means a caller that
-	// registers no listener is not told, and Done does not close.
+	// It fires just before the edge watcher ends the tunnel: Done closes and
+	// Err() carries the gone verdict as its cause, which a caller matches
+	// with the façade's ErrGone alias.
 	EventGone EventKind = "gone"
 	// EventError fires when the tunnel ends for a reason that is a failure —
 	// anything but a deliberate close. Err carries the cause.

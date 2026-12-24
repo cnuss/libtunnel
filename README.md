@@ -177,6 +177,8 @@ case errors.Is(conn.Err(), libtunnel.ErrCredentialRejected):
     // discard it and mint fresh
 case errors.Is(conn.Err(), libtunnel.ErrEdgeUnreachable):
     // the edge never accepted a connection
+case errors.Is(conn.Err(), libtunnel.ErrGone):
+    // the edge reaped the tunnel — a restart with a fresh mint is the recovery
 case errors.Is(conn.Err(), libtunnel.ErrFailed):
     // it will not come up, and the message says why
 }
@@ -196,8 +198,12 @@ case errors.Is(conn.Err(), libtunnel.ErrFailed):
 A tunnel can also stop existing while it is running — reaped by the provider,
 deleted out from under a live connection. `WithEventListener` reports that as
 `EventGone`: once the edge has been down for a few seconds, libtunnel asks it
-whether the tunnel is still one it knows, and the edge answers. It is a report,
-not a verdict — the tunnel keeps retrying, and stopping is yours to decide.
+whether the tunnel is still one it knows, and the edge answers. The edge
+watcher then ends the tunnel with `ErrGone` as the cause, so a caller reading
+`Err()` after `Done` can tell a reap from any other failure. `ErrGone` is not
+a failure class and does not answer `ErrFailed` — it is the probe's sentinel,
+re-exported from the façade so callers need not import an alpha package to
+match it.
 
 Every class except `ErrClosed` answers `errors.Is(err, libtunnel.ErrFailed)`.
 Retries are bounded by class rather than by the caller's context, so a mint

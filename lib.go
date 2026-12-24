@@ -37,6 +37,7 @@ import (
 	v1 "github.com/cnuss/libtunnel/v1"
 	"github.com/cnuss/libtunnel/v1alpha1"
 	"github.com/cnuss/libtunnel/v1alpha1/cloudflare"
+	"github.com/cnuss/libtunnel/v1alpha1/cloudflare/probe"
 )
 
 // modulePath is libtunnel's import path — used to find libtunnel's own entry
@@ -171,6 +172,15 @@ var (
 	ErrRateLimited         = v1.ErrRateLimited         // throttled past its budget
 	ErrClosed              = v1.ErrClosed              // shut down deliberately; terminal, not a failure
 )
+
+// ErrGone is the cause a reaped tunnel ends with: the edge said the tunnel no
+// longer exists and the edge watcher canceled it, EventGone fired just before.
+// It is not a failure class — Err() carries it through context.Cause — so
+// errors.Is(conn.Err(), ErrGone) tells a reap from any other failure, and a
+// restart with a fresh mint is the recovery. The sentinel is declared by the
+// probe; aliasing it here lets a caller match it without importing an alpha
+// subpackage for one value.
+var ErrGone = probe.ErrGone
 
 // New returns an unstarted tunnel on the given backend, which also supplies
 // the credential chain. T is the backend's spec type, inferred from the
